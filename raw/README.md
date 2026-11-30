@@ -66,3 +66,13 @@ ENDPOINT_CAPACITY_MAP='{"roi-image": "critical", "raw-file": "standard", "metada
 
 - `GUNICORN_WORKERS` - Number of worker processes. Default `50` (docker-compose) / `8` (Dockerfile).
 - `GUNICORN_TIMEOUT` - Worker timeout in seconds. Default `120`.
+
+### Docker Image
+
+CI publishes the image to `ghcr.io/whoigit/ifcb-rest-api/raw-data-service`:
+
+- `latest` - head of `main`
+- `sha-<commit>` - every push to `main`
+- `<version>` and `<major>.<minor>` - release tags like `v1.2.3`
+
+Deployments should pin a `sha-` or version tag rather than `latest`.
