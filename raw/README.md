@@ -6,6 +6,18 @@ IFCB parsing, fileset discovery, and storage abstractions are provided by
 `ifcbkit`. This service keeps the HTTP API, auth, capacity limiting, and
 archive assembly logic.
 
+### Dependencies
+
+Versions are pinned in `uv.lock`, and the Docker build installs exactly
+those. After changing dependencies in `pyproject.toml`, or to pick up
+newer versions, re-lock and commit `uv.lock`:
+
+```bash
+uv lock                            # after editing pyproject.toml
+uv lock --upgrade-package pillow   # upgrade one package
+uv lock --upgrade                  # upgrade everything
+```
+
 ### Required Environment Variables
 
 - `HOST_IFCB_RAW_DATA_DIR` - **Required**. Path on host machine to IFCB raw data directory (mounted to `/data/raw` in container)
