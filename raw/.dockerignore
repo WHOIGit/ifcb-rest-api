@@ -1,0 +1,22 @@
+# The Dockerfile copies this whole directory into the image
+
+# Secrets and local config
+.env
+.env.*
+
+# Python / editor cruft
+.venv
+venv
+**/__pycache__
+**/*.py[cod]
+.idea
+.DS_Store
+*.log
+
+# Docker files
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Local downloads and scratch output
+*.zip
