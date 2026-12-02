@@ -48,7 +48,7 @@ jobs:
 
       # Pull requests only check that the image builds; nothing is pushed
       - name: Build and push image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: raw
           push: ${{ github.event_name != 'pull_request' }}
