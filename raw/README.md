@@ -22,7 +22,10 @@ scope (see [Authentication](#authentication)). Interactive API docs are at
 | `GET /image/roi/{roi_id}.{png,jpg}` | One ROI image, e.g. `D20170426T161648_IFCB009_00002.png` | `fast` |
 | `GET /image/rois/{bin_id}.{zip,tar}` | All ROI images in the bin as PNGs | `slow` |
 
-Unknown bins and ROIs return 404. Data endpoints return 503 if no raw data
+A malformed bin or ROI ID returns 422; a well-formed ID that doesn't exist
+returns 404. Bin IDs are D-style (`D20170426T161648_IFCB009`) or I-style
+(`IFCB1_2010_100_123456`); ROI IDs are a bin ID plus a five-digit ROI number
+(`D20170426T161648_IFCB009_00002`). Data endpoints return 503 if no raw data
 store is configured (see [Storage](#storage)).
 
 ### Storage
