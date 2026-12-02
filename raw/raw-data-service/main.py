@@ -11,7 +11,6 @@ import botocore
 import boto3
 from fastapi import Depends, FastAPI, HTTPException, Request
 from ifcbkit import AsyncFilesystemBinStore, parse_hdr_bytes
-from ifcbkit.identifiers import parse_roi_id
 from ifcbkit.stores.caching import CachingBinStore, CachingRoiStore
 from ifcbkit.stores.filesystem import AsyncFilesystemRoiStore
 from ifcbkit.stores.s3 import AsyncS3BinStore, AsyncS3RoiStore
@@ -325,11 +324,6 @@ async def roi_image(
     token_info=_auth,
     _cap=capacity_limited(CAPACITY_FAST),
 ):
-    # A malformed ID can't name any ROI: 404 like an unknown one, not 500.
-    try:
-        parse_roi_id(path_params.roi_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail=f"ROI ID {path_params.roi_id} not found.")
     try:
         png_bytes = await request.app.state.roi_store.get(path_params.roi_id)
     except KeyError as e:
