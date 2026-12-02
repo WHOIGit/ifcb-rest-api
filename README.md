@@ -1,31 +1,31 @@
 # IFCB REST API
 
-This repository contains an initial, experimental implementation of a REST API for interacting iwth IFCB data and metadata.
+REST services for accessing IFCB (Imaging FlowCytobot) data.
 
-As of Dcecember 2025 it is not ready to be used in production.
+This repository currently contains one service:
 
-It is based on the [AMPLIfy stateless microservice framework](https://github.com/WHOIGit/amplify-stateless-microservice) and the [AMPLIfy storage utilities framework](https://github.com/WHOIGit/amplify-storage-utils). See those repositories for details about the frameworks and utilities.
+| Service | Directory | What it serves |
+|---------|-----------|----------------|
+| Raw data service | [`raw/`](raw/) | Raw IFCB bin files (`.hdr`, `.adc`, `.roi`), bin archives, ROI ID lists, header metadata, and individual or archived ROI images |
 
-## Installation and deployment
+The service is built with FastAPI. IFCB file parsing and storage access come from [ifcbkit](https://github.com/WHOIGit/ifcbkit); token authentication comes from [amplify-auth](https://github.com/WHOIGit/amplify-auth).
 
-The recommended way to deploy this service is via Docker (see `docker-compose.ymk`), but it can also be run outside of Docker by following these steps in your clone:
+## Quick start
 
-### Configure the backend
+See [`raw/README.md`](raw/README.md) for configuration, endpoints, and deployment. In short:
 
-The environment variable `IFCB_RAW_DATA_DIR` must be set to the pathname of a directory containing raw IFCB data.
-
-### Install and run the service
-
-```
-pip install '.[deploy]'
-uvicorn raw-data-service.main:app --host 0.0.0.0 --port 8001
-```
-
-If you want to develop, it is convenient to use the `-e` option on pip and the `--reload` option on `uvicorn`, like this:
-
-```
-pip install -e '.[deploy]'
-uvicorn raw-data-service.main:app --host 0.0.0.0 --port 8001 --reload
+```bash
+cd raw
+cp /path/to/your.env .env   # see raw/README.md for variables
+docker compose up -d
 ```
 
-Once running, the API is accessible using endpoints documented in Swagger/OpenAPI which you can access at `http://localhost:8001/docs`.
+API documentation is served at `http://localhost:8001/docs` once the service is running.
+
+## Docker image
+
+CI publishes the raw data service image to `ghcr.io/whoigit/ifcb-rest-api/raw-data-service` on every push to `main` and on `v*` tags. See [`raw/README.md`](raw/README.md#docker-image) for the tag scheme.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
