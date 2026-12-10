@@ -129,6 +129,7 @@ Put these in `raw/.env`; `docker-compose.yml` reads it.
 | `DASHBOARD_LIST_TOKEN` | none | Sent as a bearer token when loading the list; Annotate's `DASHBOARD_LIST_TOKEN` |
 | `DASHBOARD_MAX_FILE_MB` | `256` | Largest raw file pulled from a dashboard |
 | `DASHBOARD_PULL_CONCURRENCY` | `4` | Bins pulled from dashboards at once, across all workers |
+| `LOG_LEVEL` | `INFO` | The service's own log messages, such as pulls from dashboards; gunicorn logs separately |
 | `GUNICORN_WORKERS` | `50` (compose) / `8` (image) | |
 | `GUNICORN_TIMEOUT` | `120` | Seconds |
 

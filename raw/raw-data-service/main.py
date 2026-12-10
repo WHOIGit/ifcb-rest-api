@@ -33,6 +33,16 @@ from .redis_client import get_redis_client, close_redis_client
 
 logger = logging.getLogger(__name__)
 
+# gunicorn and uvicorn only set up their own loggers, which left this
+# service's INFO messages (pulls from dashboards, drawn bins) unshown
+_service_logger = logging.getLogger(__name__.rsplit(".", 1)[0])
+if not _service_logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("[%(asctime)s] [%(process)d] [%(levelname)s] %(name)s: %(message)s"))
+    _service_logger.addHandler(_handler)
+    _service_logger.setLevel(os.getenv("LOG_LEVEL", "INFO"))
+    _service_logger.propagate = False
+
 
 class GlobalCapacityMiddleware:
     """ASGI middleware for global capacity limiting. Runs before auth."""
