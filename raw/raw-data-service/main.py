@@ -9,8 +9,9 @@ from typing import Annotated
 
 import botocore
 import boto3
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from ifcbkit import AsyncFilesystemBinStore, parse_hdr_bytes
+from ifcbkit.identifiers import parse_roi_id
 from ifcbkit.stores.caching import CachingBinStore, CachingRoiStore
 from ifcbkit.stores.filesystem import AsyncFilesystemRoiStore
 from ifcbkit.stores.s3 import AsyncS3BinStore, AsyncS3RoiStore
@@ -24,6 +25,10 @@ from storage.redis import AsyncRedisStore
 from .archives import build_bin_archive, build_roi_archive
 from .models import RawBinParams, RawBinArchiveParams, BinIDParams, ROIImageParams, ROIArchiveParams
 from .processor import capacity_limited, CAPACITY_FAST, CAPACITY_SLOW, render_bytes
+from .pull import (
+    PULL_SCOPE, Busy, DashboardList, DashboardListNotLoaded, DashboardNotListed, DashboardPuller,
+    DashboardUnavailable, ImageDrawer, NotOnDashboard, check_dashboard_url,
+)
 from .redis_client import get_redis_client, close_redis_client
 
 logger = logging.getLogger(__name__)
@@ -220,9 +225,40 @@ async def lifespan(app: FastAPI):
         fs=app.state.fs_roi_store,
     )
 
+    # Bins pulled from dashboards are kept in S3, so pulling needs it, and the
+    # list of dashboards to pull from (pull.py)
+    app.state.dashboard_list = None
+    app.state.dashboard_puller = None
+    app.state.image_drawer = None
+    dashboard_list_url = os.getenv("DASHBOARD_LIST_URL")
+    if s3_configured and dashboard_list_url:
+        app.state.dashboard_list = DashboardList(dashboard_list_url, os.getenv("DASHBOARD_LIST_TOKEN"))
+        app.state.dashboard_puller = DashboardPuller(
+            s3_bin_store,
+            app.state.dashboard_list,
+            app.state.redis_client,
+            max_file_bytes=int(os.getenv("DASHBOARD_MAX_FILE_MB", "256")) * 1024 ** 2,
+            concurrency=int(os.getenv("DASHBOARD_PULL_CONCURRENCY", "4")),
+        )
+    if s3_configured:
+        app.state.image_drawer = ImageDrawer(
+            s3_bin_store,
+            app.state.roi_store.cache_store,
+            app.state.s3_roi_store,
+            app.state.redis_client,
+        )
+    app.state.background_tasks = set()
+    # in the background: the list's server may not be up yet
+    loading = asyncio.create_task(app.state.dashboard_list.keep_loading()) if app.state.dashboard_list else None
+
     # init complete.
     yield
     # cleanup
+    if loading is not None:
+        loading.cancel()
+        await app.state.dashboard_list.close()
+    if app.state.dashboard_puller is not None:
+        await app.state.dashboard_puller.close()
     await close_redis_client()
 
 
@@ -286,19 +322,81 @@ async def raw_archive_file(
     return render_bytes(buf, _BIN_ARCHIVE_MEDIA_TYPES[path_params.extension])
 
 
+def _in_background(request: Request, coroutine) -> None:
+    """Run coroutine after the response, keeping a reference so it finishes."""
+    tasks = request.app.state.background_tasks
+    task = asyncio.create_task(coroutine)
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+async def _pull(request: Request, bin_id: str, dashboard: str) -> None:
+    puller = request.app.state.dashboard_puller
+    if puller is None:
+        raise HTTPException(status_code=503, detail="Pulling from dashboards isn't configured "
+                                                    "(it needs S3 and DASHBOARD_LIST_URL).")
+    try:
+        await puller.pull(bin_id, dashboard)
+    except DashboardListNotLoaded:
+        raise HTTPException(status_code=503, detail="The list of dashboards to pull from hasn't loaded yet.",
+                            headers={"Retry-After": "30"})
+    except DashboardNotListed:
+        raise HTTPException(status_code=403, detail=f"{dashboard} isn't on the list of dashboards to pull from. "
+                                                    "The list is loaded when the REST API starts; restart it "
+                                                    "to load it again.")
+    except NotOnDashboard:
+        raise HTTPException(status_code=404, detail=f"Bin ID {bin_id} not found here or on the dashboard.")
+    except DashboardUnavailable as e:
+        logger.error("pulling %s failed: %s", bin_id, e)
+        raise HTTPException(status_code=502, detail=f"Couldn't get bin ID {bin_id} from the dashboard: {e}")
+    except Busy:
+        raise HTTPException(status_code=503, detail="Too many bins being pulled; try again shortly.",
+                            headers={"Retry-After": "5"})
+
+
+async def _draw_after_pull(request: Request, bin_id: str) -> None:
+    try:
+        await request.app.state.image_drawer.draw(bin_id)
+    except Exception:
+        # its images are drawn when first asked for instead
+        logger.exception("drawing ROI images of %s failed", bin_id)
+
+
 @_inner_app.get("/data/rois/{bin_id}.json", tags=["IFCB"], summary="Serve list of ROI IDs associated with the bin.")
 async def roi_ids(
     request: Request,
     path_params: Annotated[BinIDParams, Depends()],
+    dashboard: Annotated[str | None, Query(
+        max_length=2048,
+        description="URL of an IFCB dashboard dataset to pull the bin from if it isn't here; "
+                    f"its files are fetched as <dashboard>/<bin ID>.<ext>. Needs the {PULL_SCOPE} scope.",
+    )] = None,
     token_info=_auth,
     _cap=capacity_limited(CAPACITY_FAST),
 ):
-    if request.app.state.bin_store is None:
+    store = request.app.state.bin_store
+    if store is None:
         raise HTTPException(status_code=503, detail="Raw data store not configured.")
+    bin_id = path_params.bin_id
+    if dashboard is not None:
+        if PULL_SCOPE not in token_info.scopes:
+            raise HTTPException(status_code=403, detail=f"Pulling from a dashboard needs the {PULL_SCOPE} scope.")
+        try:
+            dashboard = check_dashboard_url(dashboard)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    pulled = False
+    if dashboard is not None and not await store.exists(f"{bin_id}.adc"):
+        await _pull(request, bin_id, dashboard)
+        pulled = True
     try:
-        return await request.app.state.bin_store.list_images(path_params.bin_id)
+        rois = await store.list_images(bin_id)
     except KeyError:
-        raise HTTPException(status_code=404, detail=f"Bin ID {path_params.bin_id} not found.")
+        raise HTTPException(status_code=404, detail=f"Bin ID {bin_id} not found.")
+    if pulled:
+        # so its images are ready when they're asked for
+        _in_background(request, _draw_after_pull(request, bin_id))
+    return rois
 
 
 @_inner_app.get("/metadata/raw/{bin_id}.json", tags=["IFCB"], summary="Serve metadata from the header file.")
@@ -324,10 +422,23 @@ async def roi_image(
     token_info=_auth,
     _cap=capacity_limited(CAPACITY_FAST),
 ):
+    roi_store = request.app.state.roi_store
     try:
-        png_bytes = await request.app.state.roi_store.get(path_params.roi_id)
+        try:
+            png_bytes = await roi_store.get(path_params.roi_id)
+        except KeyError:
+            # Images are only drawn from the raw data directory, so a bin whose
+            # raw files are only in S3 (pulled from a dashboard) is drawn here
+            drawer = request.app.state.image_drawer
+            bin_id, _ = parse_roi_id(path_params.roi_id)
+            if drawer is None or not await drawer.draw(bin_id):
+                raise
+            png_bytes = await roi_store.get(path_params.roi_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=f"ROI ID {path_params.roi_id} not found.") from e
+    except Busy:
+        raise HTTPException(status_code=503, detail="Drawing this bin's images; try again shortly.",
+                            headers={"Retry-After": "5"})
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error retrieving ROI ID {path_params.roi_id}: {e}")
     image_bytes = png_bytes if path_params.extension == "png" else await _jpeg_from_png(png_bytes)
