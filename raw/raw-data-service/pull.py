@@ -9,9 +9,10 @@ them. Nothing is ever deleted from S3.
 Only dashboards on IFCB Annotate's list are pulled from (DashboardList). The
 service loads the list when it starts; restarting it loads the list again.
 
-ROI images are otherwise only drawn from the raw data directory, so
-ImageDrawer draws a bin whose raw files are only in S3: all of its images at
-once, into the image cache and then S3.
+ROI images are otherwise only made from the raw data directory. For a bin
+pulled into S3, PngUploader uploads all of its images to S3 in the
+background, without the image cache, which only gets images people view.
+Images viewed before that are made one at a time by S3RoiImages.
 """
 import asyncio
 import contextlib
@@ -19,13 +20,18 @@ import hashlib
 import logging
 import secrets
 import time
+from array import array
+from collections import OrderedDict
 from io import BytesIO
 from urllib.parse import urlsplit
 
+import botocore.exceptions
 import httpx
 from ifcbkit.adc import parse_adc_bytes
-from ifcbkit.identifiers import add_target
+from ifcbkit.identifiers import add_target, parse_roi_id
 from ifcbkit.stitching import bin_images
+from ifcbkit.stores.s3 import IfcbBinKeyTransformer
+from PIL import Image
 
 logger = logging.getLogger(__name__)
 
@@ -202,11 +208,12 @@ class _RedisLock:
 class _Slots:
     """At most `limit` of something at once across every worker, through Redis."""
 
-    def __init__(self, redis_client, key: str, limit: int, ttl: int):
+    def __init__(self, redis_client, key: str, limit: int, ttl: int, poll_seconds: float = 0.25):
         self.redis = redis_client
         self.key = key
         self.limit = limit
         self.ttl = ttl
+        self.poll_seconds = poll_seconds
         self._local = asyncio.Semaphore(limit)
 
     @contextlib.asynccontextmanager
@@ -224,7 +231,7 @@ class _Slots:
             await self.redis.decr(self.key)
             if time.monotonic() > deadline:
                 raise Busy(self.key)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(self.poll_seconds)
         try:
             yield
         finally:
@@ -311,100 +318,136 @@ class DashboardPuller:
             raise DashboardUnavailable(f"{url}: {e!r}")
 
 
-def draw_pngs(bin_id: str, adc: bytes, roi: bytes) -> dict:
-    """Every ROI image of a bin as PNG bytes, by ROI ID."""
-    pngs = {}
-    for target, image in bin_images(bin_id, adc, roi).items():
-        buf = BytesIO()
-        image.save(buf, format="PNG")
-        pngs[add_target(bin_id, target)] = buf.getvalue()
-    return pngs
+def png_bytes(image) -> bytes:
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
 
 
-class ImageDrawer:
-    """Draws the ROI images of bins whose raw files are only in S3.
+class _RoiIndex:
+    """Where each ROI's pixels are in a bin's .roi file, as compact arrays."""
 
-    A bin is drawn once, all at once: its .roi file can be tens of MB, too
-    much to fetch for each image. The images go into the image cache, which
-    serves them right away, and then to S3 for good.
+    def __init__(self, bin_id: str, adc: bytes):
+        entries = parse_adc_bytes(bin_id, adc, extended=True)
+        n = max(entries, default=0) + 1
+        self.offsets = array("Q", [0]) * n
+        self.widths = array("I", [0]) * n
+        self.heights = array("I", [0]) * n
+        for target, entry in entries.items():
+            if "offset" in entry:
+                self.offsets[target] = entry["offset"]
+                self.widths[target] = entry["width"]
+                self.heights[target] = entry["height"]
+
+    def find(self, target: int) -> tuple[int, int, int]:
+        if not 0 < target < len(self.widths) or self.widths[target] == 0:
+            raise KeyError(target)
+        return self.offsets[target], self.widths[target], self.heights[target]
+
+
+class S3RoiImages:
+    """Makes single ROI images of bins whose raw files are in S3.
+
+    Reads only the image's own bytes from the bin's .roi file, where the .adc
+    says they are, as images are read from the raw data directory. Old
+    I-style bins pair up images that have to be stitched together, so for
+    those the whole .roi file is read.
     """
 
-    def __init__(
-        self,
-        s3_bin_store,
-        cache_store,
-        s3_roi_store,
-        redis_client=None,
-        *,
-        upload_concurrency: int = 16,
-        wait_seconds: float = 30.0,
-        drawn_seconds: int = 24 * 60 * 60,
-    ):
-        self.s3 = s3_bin_store
-        self.cache = cache_store
-        self.s3_rois = s3_roi_store
-        self.redis = redis_client
-        self.upload_concurrency = upload_concurrency
-        self.wait_seconds = wait_seconds
-        self.drawn_seconds = drawn_seconds
-        self._locks = _RedisLock(redis_client, "ifcb_raw:draw", hold_seconds=300)
-        self._drawn = {}
-        self._uploads = set()
+    def __init__(self, s3_client, bucket: str, raw_prefix: str = "", s3_bin_store=None, *, bins_indexed: int = 32):
+        self.client = s3_client
+        self.bucket = bucket
+        self.prefix = raw_prefix.rstrip("/") if raw_prefix else ""
+        self.bins = s3_bin_store
+        self.bins_indexed = bins_indexed
+        self._indexes = OrderedDict()
+        self._loading = {}
 
-    async def draw(self, bin_id: str) -> bool:
-        """Draw the bin's images unless they're drawn. False if it isn't in S3."""
-        if await self._is_drawn(bin_id):
-            return True
-        if not await self.s3.exists(f"{bin_id}.roi"):
-            return False
-        async with self._locks.hold(bin_id, self.wait_seconds) as holding:
-            if not holding or await self._is_drawn(bin_id):
-                return True
+    def _get(self, name: str, first: int | None = None, last: int | None = None) -> bytes:
+        """A bin file from S3, or bytes first to last of it; KeyError if it isn't there."""
+        # where AsyncS3BinStore keeps it
+        key = IfcbBinKeyTransformer().transform_key(name)
+        key = f"{self.prefix}/{key}" if self.prefix else key
+        extra = {"Range": f"bytes={first}-{last}"} if first is not None else {}
+        try:
+            return self.client.get_object(Bucket=self.bucket, Key=key, **extra)["Body"].read()
+        except botocore.exceptions.ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+                raise KeyError(name) from e
+            raise
+
+    async def _index(self, bin_id: str) -> _RoiIndex:
+        index = self._indexes.get(bin_id)
+        if index is None:
+            # one load for every request that wants it at once
+            lock = self._loading.setdefault(bin_id, asyncio.Lock())
+            try:
+                async with lock:
+                    index = self._indexes.get(bin_id)
+                    if index is None:
+                        adc = await asyncio.to_thread(self._get, f"{bin_id}.adc")
+                        index = await asyncio.to_thread(_RoiIndex, bin_id, adc)
+                        self._indexes[bin_id] = index
+                        while len(self._indexes) > self.bins_indexed:
+                            self._indexes.popitem(last=False)
+            finally:
+                self._loading.pop(bin_id, None)
+        else:
+            self._indexes.move_to_end(bin_id)
+        return index
+
+    async def get(self, roi_id: str) -> bytes:
+        """The ROI image as PNG; KeyError if its bin or the ROI isn't in S3."""
+        bin_id, target = parse_roi_id(roi_id)
+        if bin_id.startswith("I"):
+            if self.bins is None or not await self.bins.exists(f"{bin_id}.roi"):
+                raise KeyError(roi_id)
+            images = await self.bins.read_images(bin_id, rois={target})
+            if target not in images:
+                raise KeyError(roi_id)
+            return await asyncio.to_thread(png_bytes, images[target])
+        offset, width, height = (await self._index(bin_id)).find(target)
+        data = await asyncio.to_thread(self._get, f"{bin_id}.roi", offset, offset + width * height - 1)
+        if len(data) != width * height:
+            raise ValueError(f"{roi_id}: the .roi file ends before the image does")
+        image = Image.frombuffer("L", (width, height), data, "raw", "L", 0, 1)
+        return await asyncio.to_thread(png_bytes, image)
+
+
+class PngUploader:
+    """Uploads every ROI image of a pulled bin to S3, around the image cache.
+
+    Runs in the background after a pull, one bin at a time across the
+    service, making and uploading images a batch at a time. The image cache
+    only gets the images people view; images viewed before this reaches them
+    come from S3RoiImages.
+    """
+
+    def __init__(self, s3_bin_store, s3_roi_store, redis_client=None, *, batch: int = 500, concurrency: int = 16):
+        self.s3 = s3_bin_store
+        self.s3_rois = s3_roi_store
+        self.batch = batch
+        self.concurrency = concurrency
+        self._slots = _Slots(redis_client, "ifcb_raw:capacity:png_upload", 1, ttl=3600, poll_seconds=1.0)
+
+    async def upload(self, bin_id: str) -> None:
+        async with self._slots.take(wait_seconds=24 * 60 * 60):
             start = time.monotonic()
             adc = await self.s3.get(f"{bin_id}.adc")
             roi = await self.s3.get(f"{bin_id}.roi")
-            pngs = await asyncio.to_thread(draw_pngs, bin_id, adc, roi)
-            for roi_id, png in pngs.items():
-                await self.cache.put(roi_id, png)
-            # before letting go of the lock, or the next request draws it again
-            await self._mark_drawn(bin_id)
-            logger.info("drew %d ROI images of %s in %.1f s", len(pngs), bin_id, time.monotonic() - start)
-        # Uploading takes longer than drawing; the cache serves them meanwhile
-        task = asyncio.create_task(self._upload(bin_id, pngs))
-        self._uploads.add(task)
-        task.add_done_callback(self._uploads.discard)
-        return True
+            images = await asyncio.to_thread(bin_images, bin_id, adc, roi)
+            targets = list(images)
+            limit = asyncio.Semaphore(self.concurrency)
 
-    async def _upload(self, bin_id: str, pngs: dict) -> None:
-        start = time.monotonic()
-        limit = asyncio.Semaphore(self.upload_concurrency)
+            async def put(roi_id, png):
+                async with limit:
+                    await self.s3_rois.put(roi_id, png)
 
-        async def upload(roi_id, png):
-            async with limit:
-                await self.s3_rois.put(roi_id, png)
+            def make(batch):
+                return {add_target(bin_id, t): png_bytes(images[t]) for t in batch}
 
-        try:
-            await asyncio.gather(*(upload(roi_id, png) for roi_id, png in pngs.items()))
-        except Exception:
-            # so it's drawn again once the cache lets go of its images
-            await self._unmark_drawn(bin_id)
-            logger.exception("uploading ROI images of %s to S3 failed", bin_id)
-            return
-        logger.info("uploaded %d ROI images of %s to S3 in %.1f s", len(pngs), bin_id, time.monotonic() - start)
-
-    async def _is_drawn(self, bin_id: str) -> bool:
-        if self.redis is not None:
-            return bool(await self.redis.exists(f"ifcb_raw:drawn:{bin_id}"))
-        return self._drawn.get(bin_id, 0) > time.monotonic()
-
-    async def _mark_drawn(self, bin_id: str) -> None:
-        if self.redis is not None:
-            await self.redis.set(f"ifcb_raw:drawn:{bin_id}", b"1", ex=self.drawn_seconds)
-        else:
-            self._drawn[bin_id] = time.monotonic() + self.drawn_seconds
-
-    async def _unmark_drawn(self, bin_id: str) -> None:
-        if self.redis is not None:
-            await self.redis.delete(f"ifcb_raw:drawn:{bin_id}")
-        else:
-            self._drawn.pop(bin_id, None)
+            for i in range(0, len(targets), self.batch):
+                pngs = await asyncio.to_thread(make, targets[i:i + self.batch])
+                await asyncio.gather(*(put(roi_id, png) for roi_id, png in pngs.items()))
+            logger.info("uploaded %d ROI images of %s to S3 in %.1f s", len(targets), bin_id,
+                        time.monotonic() - start)

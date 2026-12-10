@@ -10,8 +10,11 @@ from io import BytesIO
 
 import httpx
 from amplify_auth.client import TokenInfo
+from botocore.exceptions import ClientError
+from ifcbkit.stitching import bin_images
 from ifcbkit.stores import AsyncBinStore, AsyncRoiStore
 from ifcbkit.stores.caching import CachingRoiStore
+from ifcbkit.stores.s3 import AsyncS3BinStore, AsyncS3RoiStore
 from PIL import Image
 
 os.environ.setdefault("AUTH_SERVICE_URL", "http://auth.invalid")
@@ -70,6 +73,43 @@ class FakeRoiStore(AsyncRoiStore):
 
     async def put(self, roi_id, image_data):
         self.images[roi_id] = image_data
+
+
+class FakeS3Client:
+    """The boto3 calls S3 stores make, in memory: keys are as in a real bucket."""
+
+    def __init__(self):
+        self.objects = {}
+        self.gets = []
+
+    def put_object(self, Bucket, Key, Body):
+        self.objects[Key] = Body
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        return {}
+
+    def get_object(self, Bucket, Key, Range=None):
+        self.gets.append((Key, Range))
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        data = self.objects[Key]
+        if Range:
+            first, last = map(int, Range.removeprefix("bytes=").split("-"))
+            data = data[first:last + 1]
+        return {"Body": BytesIO(data)}
+
+
+def s3_stores(client):
+    """Raw files under raw/, ROI images under rois/, as S3_RAW_PREFIX and S3_PREFIX set them."""
+    return AsyncS3BinStore("ifcb", client, "raw"), AsyncS3RoiStore("ifcb", client, "rois")
+
+
+def expected_png(roi_id, files=None):
+    files = files or make_bin()
+    bin_id, target = roi_id.rsplit("_", 1)
+    return pull.png_bytes(bin_images(bin_id, files["adc"], files["roi"])[int(target)])
 
 
 class FakeRedis:
@@ -289,55 +329,86 @@ class DashboardListTests(unittest.IsolatedAsyncioTestCase):
         dashboards.check(DASHBOARD)
 
 
-class DrawerTests(unittest.IsolatedAsyncioTestCase):
+class S3RoiImagesTests(unittest.IsolatedAsyncioTestCase):
 
-    def make_drawer(self, s3, redis=None):
-        self.cache, self.s3_rois = FakeRoiStore(), FakeRoiStore()
-        return pull.ImageDrawer(s3, self.cache, self.s3_rois, redis)
+    async def asyncSetUp(self):
+        self.client = FakeS3Client()
+        self.bins, _ = s3_stores(self.client)
+        for ext, data in make_bin().items():
+            await self.bins.put(f"{BIN}.{ext}", data)
+        self.images = pull.S3RoiImages(self.client, "ifcb", "raw/", self.bins)
 
-    async def uploaded(self, drawer):
-        await asyncio.gather(*drawer._uploads)
+    async def test_each_image_is_read_from_its_own_bytes(self):
+        for n, (width, height) in enumerate(SIZES, 1):
+            roi_id = f"{BIN}_{n:05d}"
+            self.assertEqual(await self.images.get(roi_id), expected_png(roi_id))
+        roi_reads = [r for key, r in self.client.gets if key.endswith(".roi")]
+        self.assertEqual(roi_reads, ["bytes=0-11", "bytes=12-21", "bytes=22-27"])
+        # the .adc is read once, from where the pull put it
+        self.assertEqual([key for key, r in self.client.gets if key.endswith(".adc")], [f"raw/2024/{BIN}.adc"])
 
-    async def test_a_bin_only_in_s3_is_drawn_into_the_cache_then_s3(self):
-        s3 = FakeBinStore({f"{BIN}.{ext}": data for ext, data in make_bin().items()})
-        drawer = self.make_drawer(s3)
-        self.assertTrue(await drawer.draw(BIN))
-        roi_ids = [f"{BIN}_{n:05d}" for n in range(1, len(SIZES) + 1)]
-        self.assertEqual(sorted(self.cache.images), roi_ids)
-        image = Image.open(BytesIO(self.cache.images[roi_ids[1]]))
-        self.assertEqual((image.format, image.size, image.getpixel((0, 0))), ("PNG", SIZES[1], 20))
-        await self.uploaded(drawer)
-        self.assertEqual(self.s3_rois.images, self.cache.images)
+    async def test_a_roi_or_bin_not_in_s3_is_a_key_error(self):
+        for roi_id in (f"{BIN}_00009", "D20240101T010000_IFCB001_00001"):
+            with self.subTest(roi_id=roi_id), self.assertRaises(KeyError):
+                await self.images.get(roi_id)
 
-    async def test_a_bin_is_drawn_once(self):
-        for redis in (FakeRedis(), None):
-            with self.subTest(redis=redis is not None):
-                s3 = FakeBinStore({f"{BIN}.{ext}": data for ext, data in make_bin().items()})
-                drawer = self.make_drawer(s3, redis)
-                await asyncio.gather(*(drawer.draw(BIN) for _ in range(5)))
-                await self.uploaded(drawer)
-                # a ROI number the bin doesn't have doesn't draw it again
-                self.assertTrue(await drawer.draw(BIN))
-                self.assertEqual(s3.gets, [f"{BIN}.adc", f"{BIN}.roi"])
+    async def test_old_style_bins_are_read_whole_to_stitch_them(self):
+        bin_id = "IFCB1_2010_100_123456"
+        lines, roi, offset = [], b"", 0
+        for i, (width, height) in enumerate(SIZES):
+            fields = ["0"] * 16
+            fields[0] = str(i + 1)
+            fields[11], fields[12], fields[13] = str(width), str(height), str(offset)
+            lines.append(",".join(fields))
+            roi += bytes([10 * (i + 1)]) * (width * height)
+            offset += width * height
+        files = {"hdr": b"x: 1\r\n", "adc": "\r\n".join(lines).encode(), "roi": roi}
+        for ext, data in files.items():
+            await self.bins.put(f"{bin_id}.{ext}", data)
+        self.assertEqual(await self.images.get(f"{bin_id}_00002"), expected_png(f"{bin_id}_00002", files))
+        self.assertNotIn((f"raw/legacy/{bin_id}.roi", "bytes=12-21"), self.client.gets)
 
-    async def test_a_bin_is_drawn_again_if_its_images_didnt_reach_s3(self):
-        s3 = FakeBinStore({f"{BIN}.{ext}": data for ext, data in make_bin().items()})
-        drawer = self.make_drawer(s3)
 
-        async def fail(roi_id, image_data):
-            raise OSError("S3 unreachable")
+class PngUploaderTests(unittest.IsolatedAsyncioTestCase):
 
-        self.s3_rois.put = fail
-        with self.assertLogs("raw-data-service.pull", "ERROR"):
-            await drawer.draw(BIN)
-            await self.uploaded(drawer)
-        await drawer.draw(BIN)
-        self.assertEqual(s3.gets, [f"{BIN}.adc", f"{BIN}.roi"] * 2)
+    async def test_every_image_goes_to_s3(self):
+        client = FakeS3Client()
+        bins, rois = s3_stores(client)
+        for ext, data in make_bin().items():
+            await bins.put(f"{BIN}.{ext}", data)
+        await pull.PngUploader(bins, rois, batch=2).upload(BIN)
+        pngs = {key: data for key, data in client.objects.items() if key.startswith("rois/")}
+        self.assertEqual(pngs, {f"rois/2024/{BIN}/{n:05d}.png": expected_png(f"{BIN}_{n:05d}")
+                                for n in range(1, len(SIZES) + 1)})
 
-    async def test_a_bin_not_in_s3_is_not_drawn(self):
-        drawer = self.make_drawer(FakeBinStore())
-        self.assertFalse(await drawer.draw(BIN))
-        self.assertEqual(self.cache.images, {})
+    async def test_one_bin_at_a_time(self):
+        bins_ = [BIN, "D20240101T010000_IFCB001"]
+        client = FakeS3Client()
+        bins, rois = s3_stores(client)
+        for b in bins_:
+            for ext, data in make_bin().items():
+                await bins.put(f"{b}.{ext}", data)
+        uploading, most = set(), 0
+        put = rois.put
+
+        async def tracking(roi_id, data):
+            nonlocal most
+            uploading.add(roi_id.rsplit("_", 1)[0])
+            most = max(most, len(uploading))
+            await asyncio.sleep(0.01)
+            await put(roi_id, data)
+
+        rois.put = tracking
+        uploader = pull.PngUploader(bins, rois, FakeRedis(), batch=1)
+        uploader._slots.poll_seconds = 0.01
+
+        async def upload(b):
+            await uploader.upload(b)
+            uploading.discard(b)
+
+        await asyncio.gather(*(upload(b) for b in bins_))
+        self.assertEqual(most, 1)
+        self.assertEqual(len([k for k in client.objects if k.startswith("rois/")]), 2 * len(SIZES))
 
 
 class EndpointTests(unittest.IsolatedAsyncioTestCase):
@@ -346,15 +417,17 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         app = main._inner_app
         self.dashboard = Dashboard()
-        self.s3 = FakeBinStore()
-        cache, s3_rois = FakeRoiStore(), FakeRoiStore()
+        self.client_s3 = FakeS3Client()
+        self.s3, s3_rois = s3_stores(self.client_s3)
+        self.cache = FakeRoiStore()
         self.dashboards = make_list()
         state = {
             "capacity_groups": {"fast": 40, "slow": 5},
             "bin_store": self.s3,
-            "roi_store": CachingRoiStore(cache=cache, s3=s3_rois),
+            "roi_store": CachingRoiStore(cache=self.cache, s3=s3_rois),
             "dashboard_puller": make_puller(self.dashboard, self.s3, dashboards=self.dashboards),
-            "image_drawer": pull.ImageDrawer(self.s3, cache, s3_rois),
+            "png_uploader": pull.PngUploader(self.s3, s3_rois),
+            "s3_roi_images": pull.S3RoiImages(self.client_s3, "ifcb", "raw", self.s3),
             "background_tasks": set(),
         }
         for name, value in state.items():
@@ -374,10 +447,24 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         r = await self.get(f"/data/rois/{BIN}.json", dashboard=DASHBOARD)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(sorted(r.json()), ["1", "2", "3"])
+        self.assertIn(f"raw/2024/{BIN}.roi", self.client_s3.objects)
         r = await self.get(f"/image/roi/{BIN}_00002.png")
         self.assertEqual((r.status_code, r.headers["content-type"]), (200, "image/png"))
-        self.assertEqual(Image.open(BytesIO(r.content)).size, SIZES[1])
+        self.assertEqual(r.content, expected_png(f"{BIN}_00002"))
         self.assertEqual((await self.get(f"/image/roi/{BIN}_00009.png")).status_code, 404)
+        await asyncio.gather(*main._inner_app.state.background_tasks)
+        # every image went to S3; only the one viewed went to the cache
+        self.assertEqual(len([k for k in self.client_s3.objects if k.startswith("rois/")]), len(SIZES))
+        self.assertEqual(list(self.cache.images), [f"{BIN}_00002"])
+
+    async def test_an_image_viewed_before_its_upload_is_kept(self):
+        for ext, data in make_bin().items():
+            await self.s3.put(f"{BIN}.{ext}", data)
+        r = await self.get(f"/image/roi/{BIN}_00003.png")
+        self.assertEqual(r.content, expected_png(f"{BIN}_00003"))
+        await asyncio.gather(*main._inner_app.state.background_tasks)
+        self.assertEqual(self.client_s3.objects[f"rois/2024/{BIN}/00003.png"], r.content)
+        self.assertEqual(list(self.cache.images), [f"{BIN}_00003"])
 
     async def test_without_a_dashboard_a_missing_bin_is_not_pulled(self):
         r = await self.get(f"/data/rois/{BIN}.json")

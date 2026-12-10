@@ -46,9 +46,10 @@ one it uses depends on what is configured; there is no backend switch.
 - **Redis:** when `REDIS_URL` is set, individual ROI images are also cached in
   Redis (bounded by `REDIS_MAX_MEMORY` with LRU eviction in the compose setup).
   Without Redis, that cache is an in-process dictionary per worker.
-- **Bins only in S3:** ROI images are drawn from raw files on the filesystem,
-  so for a bin whose raw files are only in S3, the first image request draws
-  all of the bin's images at once, into the image cache and then S3.
+- **Bins only in S3:** an image not yet in the cache or S3 is made from the
+  bin's raw files: on the filesystem if it's there, or else from just that
+  image's bytes of the `.roi` file in S3. Either way it is then kept in the
+  cache and S3.
 
 ### Pulling from dashboards
 
@@ -61,8 +62,10 @@ a bin in neither S3 nor the filesystem:
 2. checks they are one bin's files (text `.hdr` and `.adc`, and a `.roi` holding
    every ROI the `.adc` lists),
 3. uploads them to S3 under `S3_RAW_PREFIX`, and returns the ROI list,
-4. then draws the bin's ROI images into the image cache and S3 under
-   `S3_PREFIX`, so they are ready when asked for.
+4. then, in the background, uploads every ROI image of the bin to S3 under
+   `S3_PREFIX`, one bin at a time across the service. These skip the image
+   cache, which only gets images people view; an image viewed before its
+   upload is made from its bytes of the `.roi` file in S3.
 
 Nothing pulled is deleted. Pulling needs S3, and a token with the
 `ifcb:raw:pull` scope as well as `ifcb:raw:read`, since it makes the service

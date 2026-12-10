@@ -11,7 +11,6 @@ import botocore
 import boto3
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from ifcbkit import AsyncFilesystemBinStore, parse_hdr_bytes
-from ifcbkit.identifiers import parse_roi_id
 from ifcbkit.stores.caching import CachingBinStore, CachingRoiStore
 from ifcbkit.stores.filesystem import AsyncFilesystemRoiStore
 from ifcbkit.stores.s3 import AsyncS3BinStore, AsyncS3RoiStore
@@ -27,7 +26,7 @@ from .models import RawBinParams, RawBinArchiveParams, BinIDParams, ROIImagePara
 from .processor import capacity_limited, CAPACITY_FAST, CAPACITY_SLOW, render_bytes
 from .pull import (
     PULL_SCOPE, Busy, DashboardList, DashboardListNotLoaded, DashboardNotListed, DashboardPuller,
-    DashboardUnavailable, ImageDrawer, NotOnDashboard, check_dashboard_url,
+    DashboardUnavailable, NotOnDashboard, PngUploader, S3RoiImages, check_dashboard_url,
 )
 from .redis_client import get_redis_client, close_redis_client
 
@@ -239,7 +238,8 @@ async def lifespan(app: FastAPI):
     # list of dashboards to pull from (pull.py)
     app.state.dashboard_list = None
     app.state.dashboard_puller = None
-    app.state.image_drawer = None
+    app.state.png_uploader = None
+    app.state.s3_roi_images = None
     dashboard_list_url = os.getenv("DASHBOARD_LIST_URL")
     if s3_configured and dashboard_list_url:
         app.state.dashboard_list = DashboardList(dashboard_list_url, os.getenv("DASHBOARD_LIST_TOKEN"))
@@ -251,12 +251,9 @@ async def lifespan(app: FastAPI):
             concurrency=int(os.getenv("DASHBOARD_PULL_CONCURRENCY", "4")),
         )
     if s3_configured:
-        app.state.image_drawer = ImageDrawer(
-            s3_bin_store,
-            app.state.roi_store.cache_store,
-            app.state.s3_roi_store,
-            app.state.redis_client,
-        )
+        # Images of bins whose raw files are only in S3 (see pull.py)
+        app.state.png_uploader = PngUploader(s3_bin_store, app.state.s3_roi_store, app.state.redis_client)
+        app.state.s3_roi_images = S3RoiImages(app.state.s3_client, s3_bucket, s3_raw_prefix, s3_bin_store)
     app.state.background_tasks = set()
     # in the background: the list's server may not be up yet
     loading = asyncio.create_task(app.state.dashboard_list.keep_loading()) if app.state.dashboard_list else None
@@ -364,12 +361,19 @@ async def _pull(request: Request, bin_id: str, dashboard: str) -> None:
                             headers={"Retry-After": "5"})
 
 
-async def _draw_after_pull(request: Request, bin_id: str) -> None:
+async def _upload_after_pull(request: Request, bin_id: str) -> None:
     try:
-        await request.app.state.image_drawer.draw(bin_id)
+        await request.app.state.png_uploader.upload(bin_id)
     except Exception:
-        # its images are drawn when first asked for instead
-        logger.exception("drawing ROI images of %s failed", bin_id)
+        # its images are made when first viewed instead
+        logger.exception("uploading ROI images of %s to S3 failed", bin_id)
+
+
+async def _keep_in_s3(roi_store, roi_id: str, png: bytes) -> None:
+    try:
+        await roi_store.s3_store.put(roi_id, png)
+    except Exception:
+        logger.exception("keeping ROI image %s in S3 failed", roi_id)
 
 
 @_inner_app.get("/data/rois/{bin_id}.json", tags=["IFCB"], summary="Serve list of ROI IDs associated with the bin.")
@@ -395,8 +399,11 @@ async def roi_ids(
             dashboard = check_dashboard_url(dashboard)
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e))
+    # asked first: an S3-only store raises S3's own error for a missing file
     pulled = False
-    if dashboard is not None and not await store.exists(f"{bin_id}.adc"):
+    if not await store.exists(f"{bin_id}.adc"):
+        if dashboard is None:
+            raise HTTPException(status_code=404, detail=f"Bin ID {bin_id} not found.")
         await _pull(request, bin_id, dashboard)
         pulled = True
     try:
@@ -404,8 +411,7 @@ async def roi_ids(
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Bin ID {bin_id} not found.")
     if pulled:
-        # so its images are ready when they're asked for
-        _in_background(request, _draw_after_pull(request, bin_id))
+        _in_background(request, _upload_after_pull(request, bin_id))
     return rois
 
 
@@ -437,18 +443,19 @@ async def roi_image(
         try:
             png_bytes = await roi_store.get(path_params.roi_id)
         except KeyError:
-            # Images are only drawn from the raw data directory, so a bin whose
-            # raw files are only in S3 (pulled from a dashboard) is drawn here
-            drawer = request.app.state.image_drawer
-            bin_id, _ = parse_roi_id(path_params.roi_id)
-            if drawer is None or not await drawer.draw(bin_id):
+            # The image store only makes images from the raw data directory.
+            # For a bin whose raw files are only in S3 (pulled from a
+            # dashboard), make this one from its slice of the .roi file there,
+            # and keep it as the store does: in the cache, and in S3
+            s3_images = request.app.state.s3_roi_images
+            if s3_images is None:
                 raise
-            png_bytes = await roi_store.get(path_params.roi_id)
+            png_bytes = await s3_images.get(path_params.roi_id)
+            await roi_store.cache_store.put(path_params.roi_id, png_bytes)
+            if roi_store.s3_store is not None:
+                _in_background(request, _keep_in_s3(roi_store, path_params.roi_id, png_bytes))
     except KeyError as e:
         raise HTTPException(status_code=404, detail=f"ROI ID {path_params.roi_id} not found.") from e
-    except Busy:
-        raise HTTPException(status_code=503, detail="Drawing this bin's images; try again shortly.",
-                            headers={"Retry-After": "5"})
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error retrieving ROI ID {path_params.roi_id}: {e}")
     image_bytes = png_bytes if path_params.extension == "png" else await _jpeg_from_png(png_bytes)
