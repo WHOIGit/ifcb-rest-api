@@ -63,7 +63,8 @@ a bin in neither S3 nor the filesystem:
    every ROI the `.adc` lists),
 3. uploads them to S3 under `S3_RAW_PREFIX`, and returns the ROI list,
 4. then, in the background, uploads every ROI image of the bin to S3 under
-   `S3_PREFIX`, one bin at a time across the service. These skip the image
+   `S3_PREFIX`, one bin at a time across the service and
+   `PNG_UPLOAD_CONCURRENCY` images at a time. These skip the image
    cache, which only gets images people view; an image viewed before its
    upload is made from its bytes of the `.roi` file in S3.
 
@@ -132,6 +133,7 @@ Put these in `raw/.env`; `docker-compose.yml` reads it.
 | `DASHBOARD_LIST_TOKEN` | none | Sent as a bearer token when loading the list; Annotate's `DASHBOARD_LIST_TOKEN` |
 | `DASHBOARD_MAX_FILE_MB` | `256` | Largest raw file pulled from a dashboard |
 | `DASHBOARD_PULL_CONCURRENCY` | `4` | Bins pulled from dashboards at once, across all workers |
+| `PNG_UPLOAD_CONCURRENCY` | `16` | ROI images of a pulled bin uploaded to S3 at once, on threads of their own. Each upload takes a few ms of the worker's CPU, so more doesn't make them much faster (about 45 s for a bin of 8,000 images); fewer leaves more CPU for the worker's other requests on a small machine. Keep it below `S3_CONCURRENT_REQUESTS` |
 | `LOG_LEVEL` | `INFO` | The service's own log messages, such as pulls from dashboards; gunicorn logs separately |
 | `GUNICORN_WORKERS` | `50` (compose) / `8` (image) | |
 | `GUNICORN_TIMEOUT` | `120` | Seconds |

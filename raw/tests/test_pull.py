@@ -5,6 +5,8 @@ Run from raw/: python -m unittest discover -s tests -t .
 import asyncio
 import importlib
 import os
+import threading
+import time
 import unittest
 from io import BytesIO
 
@@ -14,7 +16,7 @@ from botocore.exceptions import ClientError
 from ifcbkit.stitching import bin_images
 from ifcbkit.stores import AsyncBinStore, AsyncRoiStore
 from ifcbkit.stores.caching import CachingRoiStore
-from ifcbkit.stores.s3 import AsyncS3BinStore, AsyncS3RoiStore
+from ifcbkit.stores.s3 import AsyncS3BinStore, AsyncS3RoiStore, S3RoiStore
 from PIL import Image
 
 os.environ.setdefault("AUTH_SERVICE_URL", "http://auth.invalid")
@@ -371,40 +373,70 @@ class S3RoiImagesTests(unittest.IsolatedAsyncioTestCase):
 
 class PngUploaderTests(unittest.IsolatedAsyncioTestCase):
 
+    def uploader(self, client, *args, **kwargs):
+        uploader = pull.PngUploader(s3_stores(client)[0], S3RoiStore("ifcb", client, "rois"), *args, **kwargs)
+        self.addCleanup(uploader.close)
+        return uploader
+
+    async def put_bins(self, client, *bin_ids):
+        bins = s3_stores(client)[0]
+        for bin_id in bin_ids:
+            for ext, data in make_bin().items():
+                await bins.put(f"{bin_id}.{ext}", data)
+
     async def test_every_image_goes_to_s3(self):
         client = FakeS3Client()
-        bins, rois = s3_stores(client)
-        for ext, data in make_bin().items():
-            await bins.put(f"{BIN}.{ext}", data)
-        await pull.PngUploader(bins, rois, batch=2).upload(BIN)
+        await self.put_bins(client, BIN)
+        await self.uploader(client, batch=2).upload(BIN)
         pngs = {key: data for key, data in client.objects.items() if key.startswith("rois/")}
         self.assertEqual(pngs, {f"rois/2024/{BIN}/{n:05d}.png": expected_png(f"{BIN}_{n:05d}")
                                 for n in range(1, len(SIZES) + 1)})
 
+    async def test_uploads_run_on_threads_of_their_own(self):
+        client = FakeS3Client()
+        await self.put_bins(client, BIN)
+        lock, running, most, threads = threading.Lock(), 0, 0, set()
+        put = client.put_object
+
+        def slow_put(**kwargs):
+            nonlocal running, most
+            with lock:
+                running += 1
+                most = max(most, running)
+                threads.add(threading.current_thread().name)
+            time.sleep(0.05)
+            with lock:
+                running -= 1
+            put(**kwargs)
+
+        client.put_object = slow_put
+        await self.uploader(client, concurrency=2).upload(BIN)
+        self.assertEqual(most, 2)
+        self.assertTrue(all(name.startswith("png-upload") for name in threads), threads)
+
     async def test_one_bin_at_a_time(self):
         bins_ = [BIN, "D20240101T010000_IFCB001"]
         client = FakeS3Client()
-        bins, rois = s3_stores(client)
-        for b in bins_:
-            for ext, data in make_bin().items():
-                await bins.put(f"{b}.{ext}", data)
-        uploading, most = set(), 0
-        put = rois.put
+        await self.put_bins(client, *bins_)
+        lock, uploading, most = threading.Lock(), set(), 0
+        put = client.put_object
 
-        async def tracking(roi_id, data):
+        def tracking(**kwargs):
             nonlocal most
-            uploading.add(roi_id.rsplit("_", 1)[0])
-            most = max(most, len(uploading))
-            await asyncio.sleep(0.01)
-            await put(roi_id, data)
+            with lock:
+                uploading.add(kwargs["Key"].split("/")[2])
+                most = max(most, len(uploading))
+            time.sleep(0.01)
+            put(**kwargs)
 
-        rois.put = tracking
-        uploader = pull.PngUploader(bins, rois, FakeRedis(), batch=1)
+        client.put_object = tracking
+        uploader = self.uploader(client, FakeRedis(), batch=1)
         uploader._slots.poll_seconds = 0.01
 
         async def upload(b):
             await uploader.upload(b)
-            uploading.discard(b)
+            with lock:
+                uploading.discard(b)
 
         await asyncio.gather(*(upload(b) for b in bins_))
         self.assertEqual(most, 1)
@@ -426,12 +458,13 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
             "bin_store": self.s3,
             "roi_store": CachingRoiStore(cache=self.cache, s3=s3_rois),
             "dashboard_puller": make_puller(self.dashboard, self.s3, dashboards=self.dashboards),
-            "png_uploader": pull.PngUploader(self.s3, s3_rois),
+            "png_uploader": pull.PngUploader(self.s3, S3RoiStore("ifcb", self.client_s3, "rois")),
             "s3_roi_images": pull.S3RoiImages(self.client_s3, "ifcb", "raw", self.s3),
             "background_tasks": set(),
         }
         for name, value in state.items():
             setattr(app.state, name, value)
+        self.addCleanup(state["png_uploader"].close)
         self.scopes = ["ifcb:raw:read", "ifcb:raw:pull"]
         app.dependency_overrides[main._auth.dependency] = lambda: TokenInfo(valid=True, scopes=self.scopes)
         self.addCleanup(app.dependency_overrides.clear)

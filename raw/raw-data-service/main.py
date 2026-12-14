@@ -13,7 +13,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from ifcbkit import AsyncFilesystemBinStore, parse_hdr_bytes
 from ifcbkit.stores.caching import CachingBinStore, CachingRoiStore
 from ifcbkit.stores.filesystem import AsyncFilesystemRoiStore
-from ifcbkit.stores.s3 import AsyncS3BinStore, AsyncS3RoiStore
+from ifcbkit.stores.s3 import AsyncS3BinStore, AsyncS3RoiStore, S3RoiStore
 from PIL import Image
 import redis.asyncio as redis
 
@@ -252,7 +252,12 @@ async def lifespan(app: FastAPI):
         )
     if s3_configured:
         # Images of bins whose raw files are only in S3 (see pull.py)
-        app.state.png_uploader = PngUploader(s3_bin_store, app.state.s3_roi_store, app.state.redis_client)
+        app.state.png_uploader = PngUploader(
+            s3_bin_store,
+            S3RoiStore(s3_bucket, app.state.s3_client, s3_prefix),
+            app.state.redis_client,
+            concurrency=int(os.getenv("PNG_UPLOAD_CONCURRENCY", "16")),
+        )
         app.state.s3_roi_images = S3RoiImages(app.state.s3_client, s3_bucket, s3_raw_prefix, s3_bin_store)
     app.state.background_tasks = set()
     # in the background: the list's server may not be up yet
@@ -266,6 +271,8 @@ async def lifespan(app: FastAPI):
         await app.state.dashboard_list.close()
     if app.state.dashboard_puller is not None:
         await app.state.dashboard_puller.close()
+    if app.state.png_uploader is not None:
+        app.state.png_uploader.close()
     await close_redis_client()
 
 

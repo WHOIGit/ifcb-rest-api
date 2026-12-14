@@ -22,6 +22,7 @@ import secrets
 import time
 from array import array
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from urllib.parse import urlsplit
 
@@ -421,13 +422,20 @@ class PngUploader:
     service, making and uploading images a batch at a time. The image cache
     only gets the images people view; images viewed before this reaches them
     come from S3RoiImages.
+
+    Uploads run on threads of their own: on the event loop's shared ones they
+    would be capped at a few on a small machine, and the worker's other
+    requests would wait behind them. Each upload also takes about 2-5 ms of
+    the worker's CPU in boto3, so a bin of 8,000 images takes about 45 s
+    however many run at once. s3_roi_store is a synchronous ROI store
+    (ifcbkit's S3RoiStore).
     """
 
     def __init__(self, s3_bin_store, s3_roi_store, redis_client=None, *, batch: int = 500, concurrency: int = 16):
         self.s3 = s3_bin_store
         self.s3_rois = s3_roi_store
         self.batch = batch
-        self.concurrency = concurrency
+        self._threads = ThreadPoolExecutor(concurrency, thread_name_prefix="png-upload")
         self._slots = _Slots(redis_client, "ifcb_raw:capacity:png_upload", 1, ttl=3600, poll_seconds=1.0)
 
     async def upload(self, bin_id: str) -> None:
@@ -437,17 +445,17 @@ class PngUploader:
             roi = await self.s3.get(f"{bin_id}.roi")
             images = await asyncio.to_thread(bin_images, bin_id, adc, roi)
             targets = list(images)
-            limit = asyncio.Semaphore(self.concurrency)
-
-            async def put(roi_id, png):
-                async with limit:
-                    await self.s3_rois.put(roi_id, png)
+            loop = asyncio.get_running_loop()
 
             def make(batch):
                 return {add_target(bin_id, t): png_bytes(images[t]) for t in batch}
 
             for i in range(0, len(targets), self.batch):
                 pngs = await asyncio.to_thread(make, targets[i:i + self.batch])
-                await asyncio.gather(*(put(roi_id, png) for roi_id, png in pngs.items()))
+                await asyncio.gather(*(loop.run_in_executor(self._threads, self.s3_rois.put, roi_id, png)
+                                       for roi_id, png in pngs.items()))
             logger.info("uploaded %d ROI images of %s to S3 in %.1f s", len(targets), bin_id,
                         time.monotonic() - start)
+
+    def close(self) -> None:
+        self._threads.shutdown(wait=False, cancel_futures=True)
