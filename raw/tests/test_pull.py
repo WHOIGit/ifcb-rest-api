@@ -41,6 +41,33 @@ def make_bin(sizes=SIZES):
     return {"hdr": b"softwareVersion: test\r\nrunTime: 1200\r\n", "adc": "\r\n".join(lines).encode(), "roi": roi}
 
 
+OLD_BIN = "IFCB1_2010_100_123456"
+# how IFCB1-5 headers start: quoted text, no "key: value" lines
+OLD_HDR = (b'"Imaging FlowCytobot Acquisition Software version 1.0; October 2005"\r\n'
+           b'"Heidi M. Sosik and Robert J. Olson"\r\n'
+           b'"Woods Hole Oceanographic Institution"\r\n'
+           b'"SyringeStatus =  0"\r\n'
+           b'"Temp Humidity BinarizeThresh PMT1hv(ssc) PMT2hv(chl) BlobSizeThresh"\r\n'
+           b'" 2.36"," 52.41"," 40"," .5"," .55"," 10"\r\n')
+
+
+def make_old_bin(sizes=SIZES, boxes=None):
+    """An old I-style bin's raw files: 16-column .adc lines, a V1 header.
+
+    boxes, if given, are (trigger, x, y, width, height) per ROI instead of sizes.
+    """
+    boxes = boxes or [(i + 1, 0, 0, width, height) for i, (width, height) in enumerate(sizes)]
+    lines, roi, offset = [], b"", 0
+    for i, (trigger, x, y, width, height) in enumerate(boxes):
+        fields = ["0"] * 16
+        fields[0], fields[9], fields[10] = str(trigger), str(x), str(y)
+        fields[11], fields[12], fields[13] = str(width), str(height), str(offset)
+        lines.append(",".join(fields))
+        roi += bytes([10 * (i + 1)]) * (width * height)
+        offset += width * height
+    return {"hdr": OLD_HDR, "adc": "\r\n".join(lines).encode(), "roi": roi}
+
+
 class FakeBinStore(AsyncBinStore):
     def __init__(self, files=None):
         self.files = dict(files or {})
@@ -201,6 +228,21 @@ class PullTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s3.puts, [f"{BIN}.roi", f"{BIN}.hdr", f"{BIN}.adc"])
         self.assertEqual(dashboard.requests, [DASHBOARD + f"{BIN}.{ext}" for ext in ("hdr", "adc", "roi")])
 
+    async def test_an_old_style_bin_is_pulled(self):
+        files = make_old_bin()
+        dashboard = Dashboard({DASHBOARD + f"{OLD_BIN}.{ext}": (200, data) for ext, data in files.items()})
+        s3 = FakeBinStore()
+        await make_puller(dashboard, s3).pull(OLD_BIN, DASHBOARD)
+        self.assertEqual(s3.files, {f"{OLD_BIN}.{ext}": data for ext, data in files.items()})
+
+    async def test_an_error_page_is_not_taken_for_an_old_style_header(self):
+        files = dict(make_old_bin(), hdr=b"<html><body>Server error</body></html>")
+        dashboard = Dashboard({DASHBOARD + f"{OLD_BIN}.{ext}": (200, data) for ext, data in files.items()})
+        s3 = FakeBinStore()
+        with self.assertRaises(pull.DashboardUnavailable):
+            await make_puller(dashboard, s3).pull(OLD_BIN, DASHBOARD)
+        self.assertEqual(s3.puts, [])
+
     async def test_a_bin_already_in_s3_is_not_fetched(self):
         dashboard = Dashboard()
         s3 = FakeBinStore({f"{BIN}.adc": b"x"})
@@ -355,16 +397,8 @@ class S3RoiImagesTests(unittest.IsolatedAsyncioTestCase):
                 await self.images.get(roi_id)
 
     async def test_old_style_bins_are_read_whole_to_stitch_them(self):
-        bin_id = "IFCB1_2010_100_123456"
-        lines, roi, offset = [], b"", 0
-        for i, (width, height) in enumerate(SIZES):
-            fields = ["0"] * 16
-            fields[0] = str(i + 1)
-            fields[11], fields[12], fields[13] = str(width), str(height), str(offset)
-            lines.append(",".join(fields))
-            roi += bytes([10 * (i + 1)]) * (width * height)
-            offset += width * height
-        files = {"hdr": b"x: 1\r\n", "adc": "\r\n".join(lines).encode(), "roi": roi}
+        bin_id = OLD_BIN
+        files = make_old_bin()
         for ext, data in files.items():
             await self.bins.put(f"{bin_id}.{ext}", data)
         self.assertEqual(await self.images.get(f"{bin_id}_00002"), expected_png(f"{bin_id}_00002", files))
@@ -489,6 +523,22 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         # every image went to S3; only the one viewed went to the cache
         self.assertEqual(len([k for k in self.client_s3.objects if k.startswith("rois/")]), len(SIZES))
         self.assertEqual(list(self.cache.images), [f"{BIN}_00002"])
+
+    async def test_old_style_pairs_are_listed_as_one_stitched_roi(self):
+        # ROIs 1 and 2: one particle split in two (same trigger, overlapping); 3 on its own
+        boxes = [(1, 10, 10, 20, 10), (1, 20, 12, 25, 12), (2, 100, 100, 5, 5)]
+        for ext, data in make_old_bin(boxes=boxes).items():
+            await self.s3.put(f"{OLD_BIN}.{ext}", data)
+        r = await self.get(f"/data/rois/{OLD_BIN}.json")
+        self.assertEqual(r.status_code, 200)
+        rois = r.json()
+        self.assertEqual(sorted(rois), ["1", "3"])
+        self.assertEqual([rois["1"][k] for k in ("x", "y", "width", "height")], [10, 10, 35, 14])
+        self.assertEqual([rois["3"][k] for k in ("width", "height")], [5, 5])
+        # the list matches the images: the stitched one is that size, the second half has none
+        image = await self.get(f"/image/roi/{OLD_BIN}_00001.png")
+        self.assertEqual(Image.open(BytesIO(image.content)).size, (35, 14))
+        self.assertEqual((await self.get(f"/image/roi/{OLD_BIN}_00002.png")).status_code, 404)
 
     async def test_an_image_viewed_before_its_upload_is_kept(self):
         for ext, data in make_bin().items():

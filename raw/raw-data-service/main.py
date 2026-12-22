@@ -26,7 +26,7 @@ from .models import RawBinParams, RawBinArchiveParams, BinIDParams, ROIImagePara
 from .processor import capacity_limited, CAPACITY_FAST, CAPACITY_SLOW, render_bytes
 from .pull import (
     PULL_SCOPE, Busy, DashboardList, DashboardListNotLoaded, DashboardNotListed, DashboardPuller,
-    DashboardUnavailable, NotOnDashboard, PngUploader, S3RoiImages, check_dashboard_url,
+    DashboardUnavailable, NotOnDashboard, PngUploader, S3RoiImages, check_dashboard_url, stitched_rois,
 )
 from .redis_client import get_redis_client, close_redis_client
 
@@ -415,6 +415,8 @@ async def roi_ids(
         pulled = True
     try:
         rois = await store.list_images(bin_id)
+        if bin_id.startswith("I"):
+            rois = await asyncio.to_thread(stitched_rois, bin_id, await store.get(f"{bin_id}.adc"), rois)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Bin ID {bin_id} not found.")
     if pulled:

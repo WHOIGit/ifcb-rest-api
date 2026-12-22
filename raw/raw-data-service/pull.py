@@ -30,7 +30,7 @@ import botocore.exceptions
 import httpx
 from ifcbkit.adc import parse_adc_bytes
 from ifcbkit.identifiers import add_target, parse_roi_id
-from ifcbkit.stitching import bin_images
+from ifcbkit.stitching import bin_images, detect_pairs
 from ifcbkit.stores.s3 import IfcbBinKeyTransformer
 from PIL import Image
 
@@ -79,6 +79,30 @@ def check_dashboard_url(url: str) -> str:
     return url if url.endswith("/") else url + "/"
 
 
+def stitched_rois(bin_id: str, adc: bytes, rois: dict) -> dict:
+    """A bin's ROI list as its images are served: stitched, for old I-style bins.
+
+    IFCB1-5 sometimes split a particle into two overlapping ROIs. Their images
+    are served stitched together (ifcbkit's BinImages, as the IFCB dashboard
+    does), so list each pair as its first ROI, covering both, and leave out
+    the second, which has no image of its own.
+    """
+    adc_data = parse_adc_bytes(bin_id, adc, extended=True)
+    pairs = [(a, b) for a, b in detect_pairs(bin_id, adc_data) if a in rois and b in rois]
+    if not pairs:
+        return rois
+    rois = dict(rois)
+    for a, b in pairs:
+        ea, eb = adc_data[a], adc_data[b]
+        x, y = min(ea["x"], eb["x"]), min(ea["y"], eb["y"])
+        width = max(ea["x"] + ea["width"], eb["x"] + eb["width"]) - x
+        height = max(ea["y"] + ea["height"], eb["y"] + eb["height"]) - y
+        rois[a] = {**rois[a], "x": x, "y": y, "width": width, "height": height}
+    for _, b in pairs:
+        rois.pop(b, None)
+    return rois
+
+
 def check_raw_files(bin_id: str, hdr: bytes, adc: bytes, roi: bytes) -> None:
     """Raise DashboardUnavailable unless these look like one bin's raw files.
 
@@ -90,7 +114,10 @@ def check_raw_files(bin_id: str, hdr: bytes, adc: bytes, roi: bytes) -> None:
         adc_text = adc.decode("utf-8")
     except UnicodeDecodeError:
         raise DashboardUnavailable(f"{bin_id}: .hdr or .adc isn't text")
-    if not any(":" in line for line in hdr_text.splitlines()):
+    # D-style headers are "key: value" lines. Old I-style ones (IFCB1-5) are
+    # quoted text: "Imaging FlowCytobot Acquisition Software version 1.0; ..."
+    old_style = bin_id.startswith("I")
+    if not any(line.startswith('"') if old_style else ":" in line for line in hdr_text.splitlines()):
         raise DashboardUnavailable(f"{bin_id}: .hdr has no header fields")
     # the ROI's byte offset is the last column ifcbkit reads
     columns = 14 if bin_id.startswith("I") else 18
