@@ -17,7 +17,7 @@ scope (see [Authentication](#authentication)). Interactive API docs are at
 | `GET /health` | `{"status": "ok"}` (no auth) | none |
 | `GET /data/raw/{bin_id}.{hdr,adc,roi}` | One raw bin file | `fast` |
 | `GET /data/archive/{bin_id}.{zip,tgz}` | The bin's `.hdr`, `.adc` and `.roi` in one archive | `slow` |
-| `GET /data/rois/{bin_id}.json` | ROIs in the bin, keyed by ROI number, with `roi_id`, `x`, `y`, `width`, `height` | `fast` |
+| `GET /data/rois/{bin_id}.json[?dashboard=<url>]` | ROIs in the bin, keyed by ROI number, with `roi_id`, `x`, `y`, `width`, `height`. With `dashboard`, a bin that isn't here is pulled from that dashboard first (see [Pulling from dashboards](#pulling-from-dashboards)) | `fast` |
 | `GET /metadata/raw/{bin_id}.json` | Parsed header (`.hdr`) metadata | `fast` |
 | `GET /image/roi/{roi_id}.{png,jpg}` | One ROI image, e.g. `D20170426T161648_IFCB009_00002.png` | `fast` |
 | `GET /image/rois/{bin_id}.{zip,tar}` | All ROI images in the bin as PNGs | `slow` |
@@ -46,6 +46,51 @@ one it uses depends on what is configured; there is no backend switch.
 - **Redis:** when `REDIS_URL` is set, individual ROI images are also cached in
   Redis (bounded by `REDIS_MAX_MEMORY` with LRU eviction in the compose setup).
   Without Redis, that cache is an in-process dictionary per worker.
+- **Bins only in S3:** an image not yet in the cache or S3 is made from the
+  bin's raw files: on the filesystem if it's there, or else from just that
+  image's bytes of the `.roi` file in S3. Either way it is then kept in the
+  cache and S3.
+
+### Pulling from dashboards
+
+A client that knows which IFCB dashboard a bin comes from can have the service
+fetch bins it doesn't have yet. IFCB Annotate does this with the dashboard
+datasets it lists. `GET /data/rois/{bin_id}.json?dashboard=<dataset URL>`, for
+a bin in neither S3 nor the filesystem:
+
+1. fetches `<dataset URL>/<bin_id>.hdr`, `.adc` and `.roi` from the dashboard,
+2. checks they are one bin's files (text `.hdr` and `.adc`, and a `.roi` holding
+   every ROI the `.adc` lists),
+3. uploads them to S3 under `S3_RAW_PREFIX`, and returns the ROI list,
+4. then, in the background, uploads every ROI image of the bin to S3 under
+   `S3_PREFIX`, one bin at a time across the service and
+   `PNG_UPLOAD_CONCURRENCY` images at a time. These skip the image
+   cache, which only gets images people view; an image viewed before its
+   upload is made from its bytes of the `.roi` file in S3.
+
+Nothing pulled is deleted. Pulling needs S3, and a token with the
+`ifcb:raw:pull` scope as well as `ifcb:raw:read`, since it makes the service
+fetch from a URL the client chose and store what it gets for everyone.
+
+**Which dashboards:** only those on IFCB Annotate's list. Annotate serves its
+dashboard datasets at `/dashboards.json`; set `DASHBOARD_LIST_URL` to that
+(e.g. `http://annotate-web:8000/dashboards.json`) and `DASHBOARD_LIST_TOKEN` to
+the token Annotate expects. The service loads the list **once, when it
+starts**, and keeps trying every 30 seconds until Annotate answers; until then
+pulls return 503. **To pick up dashboards added in Annotate since, restart the
+service.** A dashboard not on the list returns 403. Without
+`DASHBOARD_LIST_URL`, pulling is off (503).
+
+The service also refuses dashboard URLs other than `http` or `https`, or with a
+username, password, query or fragment (422), and doesn't follow redirects or
+pull files over `DASHBOARD_MAX_FILE_MB` (502).
+
+A bin the dashboard doesn't have returns 404, and the service doesn't ask that
+dashboard about it again for 5 minutes. An unreachable dashboard, or files that
+aren't a bin, return 502. Each bin is pulled by one request at a time, and at
+most `DASHBOARD_PULL_CONCURRENCY` bins at once; a request that waits over a
+minute for either returns 503 with `Retry-After`. Without `dashboard`, a
+missing bin is a 404 as before.
 
 ### Authentication
 
@@ -61,6 +106,9 @@ service. Issue tokens with amplify-auth's `amplify-auth-cli`, using the same
 ```bash
 ADMIN_TOKEN=... AUTH_URL=http://localhost:8000 amplify-auth-cli create my-client --scopes ifcb:raw:read
 ```
+
+Add `ifcb:raw:pull` to `--scopes` only for clients trusted to pull from
+dashboards, such as IFCB Annotate.
 
 ### Environment Variables
 
@@ -81,6 +129,12 @@ Put these in `raw/.env`; `docker-compose.yml` reads it.
 | `S3_RAW_PREFIX` | `""` | Key prefix for raw bin files |
 | `S3_CONCURRENT_REQUESTS` | `50` | S3 connection pool size |
 | `REDIS_URL` | none | Set automatically by `docker-compose.yml`. Without it, capacity limiting is off |
+| `DASHBOARD_LIST_URL` | none | IFCB Annotate's `/dashboards.json`: the dashboards bins may be pulled from. Without it, pulling is off |
+| `DASHBOARD_LIST_TOKEN` | none | Sent as a bearer token when loading the list; Annotate's `DASHBOARD_LIST_TOKEN` |
+| `DASHBOARD_MAX_FILE_MB` | `256` | Largest raw file pulled from a dashboard |
+| `DASHBOARD_PULL_CONCURRENCY` | `4` | Bins pulled from dashboards at once, across all workers |
+| `PNG_UPLOAD_CONCURRENCY` | `16` | ROI images of a pulled bin uploaded to S3 at once, on threads of their own. Each upload takes a few ms of the worker's CPU, so more doesn't make them much faster (about 45 s for a bin of 8,000 images); fewer leaves more CPU for the worker's other requests on a small machine. Keep it below `S3_CONCURRENT_REQUESTS` |
+| `LOG_LEVEL` | `INFO` | The service's own log messages, such as pulls from dashboards; gunicorn logs separately |
 | `GUNICORN_WORKERS` | `50` (compose) / `8` (image) | |
 | `GUNICORN_TIMEOUT` | `120` | Seconds |
 
@@ -131,6 +185,13 @@ AUTH_SERVICE_URL=http://localhost:8000 uv run uvicorn raw-data-service.main:app 
 
 Outside Docker the filesystem store still reads from `/data/raw`, so create or
 symlink that path, or configure S3.
+
+**Tests** (no network or services needed):
+
+```bash
+cd raw
+AUTH_SERVICE_URL=http://auth.invalid uv run python -m unittest discover -s tests -t .
+```
 
 ### Dependencies
 
